@@ -5,9 +5,8 @@
 #include "duckdb/parser/expression/collate_expression.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/query_node/set_operation_node.hpp"
-#include "duckdb/parser/statement/select_statement.hpp"
-#include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/column_qualifier.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression_binder/order_binder.hpp"
@@ -175,12 +174,6 @@ void Binder::BuildUnionByNameInfo(BoundSetOperationNode &result) {
 				}
 			}
 		}
-		// compute the final type for each column
-		if (!CanContainNulls()) {
-			if (ExpressionBinder::ContainsNullType(result_type)) {
-				result_type = ExpressionBinder::ExchangeNullType(result_type);
-			}
-		}
 		result.types.push_back(std::move(result_type));
 	}
 
@@ -243,27 +236,6 @@ static void GatherSetOpBinders(vector<BoundStatement> &children, vector<shared_p
 	}
 }
 
-// whether an ORDER BY expression of a set operation can be resolved against the select lists of its leaves
-static bool SetOpProvidesOrderExpression(const ParsedExpression &expr, const QueryNode &node) {
-	if (node.type == QueryNodeType::SET_OPERATION_NODE) {
-		for (auto &child : node.Cast<SetOperationNode>().children) {
-			if (SetOpProvidesOrderExpression(expr, *child)) {
-				return true;
-			}
-		}
-		return false;
-	}
-	if (node.type != QueryNodeType::SELECT_NODE) {
-		return true;
-	}
-	for (auto &select_expr : node.Cast<SelectNode>().select_list) {
-		if (select_expr->Equals(expr)) {
-			return true;
-		}
-	}
-	return false;
-}
-
 static bool OrderExpressionIsSimple(const ParsedExpression &expr) {
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::COLUMN_REF:
@@ -279,16 +251,45 @@ static bool OrderExpressionIsSimple(const ParsedExpression &expr) {
 	}
 }
 
-// ORDER BY expressions over the columns of a set operation (e.g. "ORDER BY col IS NULL, col") cannot be pushed into
-// every child; they are evaluated over the result instead by binding SELECT * FROM (set operation) ORDER BY ...
-static bool SetOpNeedsOrderWrap(const SetOperationNode &statement) {
+static bool OrderExpressionResolvesOnOutput(Binder &output_binder, const ParsedExpression &expr) {
+	auto expr_copy = expr.Copy();
+	ColumnQualifier qualifier(output_binder);
+	vector<identifier_set_t> lambda_params;
+	qualifier.QualifyColumnNames(expr_copy, lambda_params);
+	return !qualifier.HasUnresolvedColumn() && !qualifier.HasNonScalarFunction();
+}
+
+static bool OrderExpressionMatchesProjection(const ParsedExpression &expr, vector<reference<Binder>> &binders,
+                                             const SelectBindState &bind_state) {
+	auto expr_copy = expr.Copy();
+	for (auto &binder : binders) {
+		ExpressionBinder::QualifyColumnNames(binder.get(), expr_copy);
+	}
+	return bind_state.projection_map.find(*expr_copy) != bind_state.projection_map.end();
+}
+
+// ORDER BY expressions over the columns of a set operation are evaluated over the result by wrapping the bound set
+// operation in SELECT * FROM (set operation) ORDER BY ...
+static bool SetOpNeedsOrderWrap(Binder &binder, const SetOperationNode &statement, const BoundSetOperationNode &result,
+                                vector<reference<Binder>> &binders, const SelectBindState &bind_state) {
+	shared_ptr<Binder> output_binder;
 	for (auto &modifier : statement.modifiers) {
 		if (modifier->type != ResultModifierType::ORDER_MODIFIER) {
 			continue;
 		}
 		for (auto &order : modifier->Cast<OrderModifier>().orders) {
-			if (!OrderExpressionIsSimple(*order.expression) &&
-			    !SetOpProvidesOrderExpression(*order.expression, statement)) {
+			if (OrderExpressionIsSimple(*order.expression)) {
+				continue;
+			}
+			if (!output_binder) {
+				output_binder = Binder::CreateBinder(binder.context, &binder);
+				auto subquery_alias = Identifier("unnamed_subquery");
+				auto output_names = BindContext::AliasColumnNames(subquery_alias, result.names, {});
+				output_binder->bind_context.AddGenericBinding(result.setop_index, subquery_alias, output_names,
+				                                              result.types);
+			}
+			if (OrderExpressionResolvesOnOutput(*output_binder, *order.expression) ||
+			    !OrderExpressionMatchesProjection(*order.expression, binders, bind_state)) {
 				return true;
 			}
 		}
@@ -296,31 +297,7 @@ static bool SetOpNeedsOrderWrap(const SetOperationNode &statement) {
 	return false;
 }
 
-static unique_ptr<SelectNode> WrapSetOpForOrdering(const SetOperationNode &statement) {
-	auto inner = statement.Copy();
-	auto &inner_setop = inner->Cast<SetOperationNode>();
-	auto outer = make_uniq<SelectNode>();
-	vector<unique_ptr<ResultModifier>> inner_modifiers;
-	for (auto &modifier : inner_setop.modifiers) {
-		if (modifier->type == ResultModifierType::DISTINCT_MODIFIER) {
-			inner_modifiers.push_back(std::move(modifier));
-		} else {
-			outer->modifiers.push_back(std::move(modifier));
-		}
-	}
-	inner_setop.modifiers = std::move(inner_modifiers);
-	auto subquery = make_uniq<SelectStatement>();
-	subquery->node = std::move(inner);
-	outer->select_list.push_back(make_uniq<StarExpression>());
-	outer->from_table = make_uniq<SubqueryRef>(std::move(subquery));
-	return outer;
-}
-
 BoundStatement Binder::BindNode(SetOperationNode &statement) {
-	if (SetOpNeedsOrderWrap(statement)) {
-		auto wrapped = WrapSetOpForOrdering(statement);
-		return BindNode(*wrapped);
-	}
 	BoundSetOperationNode result;
 	result.setop_type = statement.setop_type;
 	result.setop_all = statement.setop_all;
@@ -368,11 +345,6 @@ BoundStatement Binder::BindNode(SetOperationNode &statement) {
 				auto &child_types = result.bound_children[child_idx].types;
 				result_type = LogicalType::ForceMaxLogicalType(context, result_type, child_types[i]);
 			}
-			if (!CanContainNulls()) {
-				if (ExpressionBinder::ContainsNullType(result_type)) {
-					result_type = ExpressionBinder::ExchangeNullType(result_type);
-				}
-			}
 			result.types.push_back(std::move(result_type));
 		}
 	}
@@ -386,12 +358,59 @@ BoundStatement Binder::BindNode(SetOperationNode &statement) {
 	}
 
 	SelectBindState bind_state;
+	vector<reference<Binder>> binders;
 	if (!statement.modifiers.empty()) {
 		// handle the ORDER BY/DISTINCT clauses
-		vector<reference<Binder>> binders;
 		GatherSetOpBinders(result.bound_children, result.child_binders, binders);
 		GatherAliases(result, result.bound_children, bind_state);
+	}
 
+	if (SetOpNeedsOrderWrap(*this, statement, result, binders, bind_state)) {
+		vector<unique_ptr<ResultModifier>> inner_modifiers;
+		vector<unique_ptr<ResultModifier>> outer_modifiers;
+		for (auto &modifier : statement.modifiers) {
+			if (modifier->type == ResultModifierType::DISTINCT_MODIFIER) {
+				inner_modifiers.push_back(std::move(modifier));
+			} else {
+				outer_modifiers.push_back(std::move(modifier));
+			}
+		}
+		statement.modifiers = std::move(inner_modifiers);
+		if (!statement.modifiers.empty()) {
+			OrderBinder order_binder(binders, bind_state);
+			PrepareModifiers(order_binder, statement, result);
+		}
+		BindModifiers(result, result.setop_index, result.names, result.types, bind_state);
+
+		BoundStatement setop_statement;
+		setop_statement.types = result.types;
+		setop_statement.names = result.names;
+		setop_statement.plan = CreatePlan(result);
+
+		auto index = unnamed_subquery_index++;
+		Identifier subquery_alias("unnamed_subquery");
+		if (index > 1) {
+			subquery_alias = Identifier(subquery_alias + to_string(index));
+		}
+		auto output_names = BindContext::AliasColumnNames(subquery_alias, setop_statement.names, {});
+		bind_context.AddGenericBinding(setop_statement.plan->GetRootIndex(), subquery_alias, output_names,
+		                               setop_statement.types);
+
+		SelectNode outer;
+		outer.select_list.push_back(make_uniq<StarExpression>());
+		outer.modifiers = std::move(outer_modifiers);
+		return BindSelectNode(outer, std::move(setop_statement));
+	}
+
+	if (!CanContainNulls()) {
+		for (auto &result_type : result.types) {
+			if (ExpressionBinder::ContainsNullType(result_type)) {
+				result_type = ExpressionBinder::ExchangeNullType(result_type);
+			}
+		}
+	}
+
+	if (!statement.modifiers.empty()) {
 		// now we perform the actual resolution of the ORDER BY/DISTINCT expressions
 		OrderBinder order_binder(binders, bind_state);
 		PrepareModifiers(order_binder, statement, result);

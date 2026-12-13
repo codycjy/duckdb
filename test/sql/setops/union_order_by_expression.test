@@ -82,3 +82,157 @@ statement error
 SELECT i FROM t1 UNION ALL SELECT i FROM t2 ORDER BY s IS NULL
 ----
 <REGEX>:Binder Error.*
+
+# ORDER BY expression over output columns evaluates on the set operation result even when a branch selects the same expression
+statement ok
+CREATE TABLE u1(a INT, b INT);
+
+statement ok
+INSERT INTO u1 VALUES (100, 1);
+
+statement ok
+CREATE TABLE u2(a INT, b INT);
+
+statement ok
+INSERT INTO u2 VALUES (100, 50);
+
+# expression matches only the second branch (column 0), while b is output column 1
+query II
+SELECT a, b FROM u1 UNION ALL SELECT b + 1, 20 FROM u1 ORDER BY b + 1
+----
+100	1
+2	20
+
+# expression matches only the first branch (column 0), while b is output column 1
+query II
+SELECT b + 1 AS a, b FROM u2 UNION ALL SELECT 10, 100 FROM u2 ORDER BY b + 1
+----
+51	50
+10	100
+
+# expression matches a single branch when branches read different tables
+query II
+SELECT a, b FROM u1 UNION ALL SELECT b + 1, 20 FROM u2 ORDER BY b + 1
+----
+100	1
+51	20
+
+# SELECT * in the first branch exposes column b to ORDER BY b + 1
+query II
+SELECT * FROM u1 UNION ALL SELECT b + 1, 20 FROM u1 ORDER BY b + 1
+----
+100	1
+2	20
+
+# single column where second branch selects the same expression over that column
+query I
+SELECT a FROM (VALUES (21)) t(a) UNION ALL SELECT a % 10 + 8 FROM (VALUES (21)) t(a) ORDER BY a % 10 + 8
+----
+21
+9
+
+# expression matches both branches at column 0, while output column b holds different values
+query II
+SELECT b + 1 AS x, a AS b FROM (VALUES (100, 1)) l(a, b) UNION ALL SELECT b + 1 AS x, a AS b FROM (VALUES (5, 50)) r(a, b) ORDER BY b + 1
+----
+51	5
+2	100
+
+# UNION (distinct) with ORDER BY expression matching a single branch and LIMIT
+query II
+SELECT a, b FROM u1 UNION SELECT b + 1, 20 FROM u1 UNION SELECT a, b FROM u1 ORDER BY b + 1 LIMIT 1
+----
+100	1
+
+# UNION ALL BY NAME
+query II
+SELECT a, b FROM u1 UNION ALL BY NAME SELECT b + 1 AS a, 20 AS b FROM u1 ORDER BY b + 1
+----
+100	1
+2	20
+
+query III
+SELECT a, b FROM u1 UNION ALL BY NAME SELECT b + 1 AS c FROM u1 ORDER BY b + 1 NULLS LAST
+----
+100	1	NULL
+NULL	NULL	2
+
+# EXCEPT and INTERSECT
+statement ok
+CREATE TABLE u3(a INT, b INT);
+
+statement ok
+INSERT INTO u3 VALUES (100, 1), (2, 20), (50, 10);
+
+statement ok
+CREATE TABLE u4(a INT, b INT);
+
+statement ok
+INSERT INTO u4 VALUES (49, 10);
+
+query II
+SELECT a, b FROM u3 EXCEPT SELECT b + 1, 10 FROM u4 ORDER BY b + 1
+----
+100	1
+50	10
+2	20
+
+query II
+SELECT a, b FROM u3 INTERSECT SELECT b + 1, CASE WHEN b = 99 THEN 1 ELSE 20 END FROM (VALUES (99), (1)) r(b) ORDER BY b + 1
+----
+100	1
+2	20
+
+# nested set operations
+query II
+(SELECT a, b FROM u1 UNION ALL SELECT a, b FROM u2) UNION ALL SELECT b + 1, 20 FROM u1 ORDER BY b + 1
+----
+100	1
+2	20
+100	50
+
+# struct field extraction, lambda, and method chaining over output columns
+query II
+SELECT a, s FROM (VALUES (100, {'x': 1})) t(a, s) UNION ALL SELECT s.x + 1, {'x': 20} FROM (VALUES (100, {'x': 1})) t(a, s) ORDER BY s.x + 1
+----
+100	{'x': 1}
+2	{'x': 20}
+
+query II
+SELECT a, l FROM (VALUES ([99], [1, 2])) t(a, l) UNION ALL SELECT list_filter(l, lambda x: x > 1), [10] FROM (VALUES ([99], [1, 2])) t(a, l) ORDER BY list_filter(l, lambda x: x > 1)
+----
+[99]	[1, 2]
+[2]	[10]
+
+query IT
+SELECT a, s FROM (VALUES (100, 'a')) t(a, s) UNION ALL SELECT s.len() + 1, 'zzzzz' FROM (VALUES (100, 'a')) t(a, s) ORDER BY s.len() + 1
+----
+100	a
+2	zzzzz
+
+# aggregate expressions present in every branch keep resolving against the select lists
+query I
+SELECT count(*) FROM u1 UNION ALL SELECT count(*) FROM u3 ORDER BY count(*)
+----
+1
+3
+
+query II
+SELECT a, sum(a) FROM u1 GROUP BY a UNION ALL SELECT a, sum(a) FROM u3 GROUP BY a ORDER BY sum(a)
+----
+2	2
+50	50
+100	100
+100	100
+
+# unprojected aggregate in ORDER BY still raises a binder error
+statement error
+SELECT a, b FROM u1 UNION ALL SELECT a, b FROM u2 ORDER BY sum(b)
+----
+<REGEX>:Binder Error.*GROUP BY.*
+
+# unknown function over an output column still raises a catalog error
+statement error
+SELECT a, b FROM u1 UNION ALL SELECT b + 1, 20 FROM u1 ORDER BY no_such_func(b)
+----
+<REGEX>:Catalog Error.*no_such_func.*

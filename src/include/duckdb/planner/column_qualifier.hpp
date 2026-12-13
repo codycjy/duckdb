@@ -45,6 +45,13 @@ public:
 
 	optional_ptr<CatalogEntry> QualifyFunction(FunctionExpression &function);
 
+	bool HasUnresolvedColumn() const {
+		return has_unresolved_column;
+	}
+	bool HasNonScalarFunction() const {
+		return has_non_scalar_function;
+	}
+
 private:
 	Binder &binder;
 	optional_ptr<vector<DummyBinding>> lambda_bindings;
@@ -52,6 +59,8 @@ private:
 	optional_ptr<HavingBinder> having_binder;
 	//! The parameters of enclosing keyword-syntax lambdas, pushed while qualifying their bodies
 	vector<identifier_set_t> definite_lambda_params;
+	bool has_unresolved_column = false;
+	bool has_non_scalar_function = false;
 
 private:
 	unique_ptr<ParsedExpression> QualifyColumnNameWithManyDotsInternal(ColumnRefExpression &col_ref, ErrorData &error,

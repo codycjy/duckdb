@@ -225,6 +225,9 @@ void ColumnQualifier::QualifyColumnNames(unique_ptr<ParsedExpression> &expr, vec
 			// replace the expression with the qualified column reference
 			new_expr->SetQueryLocation(col_ref.GetQueryLocation());
 			expr = std::move(new_expr);
+		} else if (!LambdaExpression::IsLambdaParameter(lambda_params, col_ref.ColumnNames()[0]) &&
+		           (col_ref.IsQualified() || SQLValueFunctionName(col_ref.GetColumnName()).empty())) {
+			has_unresolved_column = true;
 		}
 		return;
 	}
@@ -245,6 +248,11 @@ void ColumnQualifier::QualifyColumnNames(unique_ptr<ParsedExpression> &expr, vec
 		optional_ptr<CatalogEntry> function_entry;
 		if (!ExpressionBinder::IsUnnestFunction(function.FunctionName())) {
 			function_entry = QualifyFunction(function);
+		} else {
+			has_non_scalar_function = true;
+		}
+		if (function_entry && function_entry->type == CatalogType::AGGREGATE_FUNCTION_ENTRY) {
+			has_non_scalar_function = true;
 		}
 		// Aggregate arguments use JSON arrows, never lambda parameters.
 		if (function.IsLambdaFunction() &&
@@ -253,6 +261,10 @@ void ColumnQualifier::QualifyColumnNames(unique_ptr<ParsedExpression> &expr, vec
 		}
 
 		next_within_function_expression = true;
+		break;
+	}
+	case ExpressionType::GROUPING_FUNCTION: {
+		has_non_scalar_function = true;
 		break;
 	}
 	default: // fall through
