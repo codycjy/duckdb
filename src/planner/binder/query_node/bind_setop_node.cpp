@@ -297,18 +297,22 @@ static bool SetOpNeedsOrderWrap(const SetOperationNode &statement) {
 }
 
 static unique_ptr<SelectNode> WrapSetOpForOrdering(const SetOperationNode &statement) {
-	auto inner = statement.Copy();
-	auto &inner_setop = inner->Cast<SetOperationNode>();
+	// CTEs on statement are already bound by the enclosing BindNode(QueryNode &), so omit cte_map
+	auto inner = make_uniq<SetOperationNode>();
+	inner->setop_type = statement.setop_type;
+	inner->setop_all = statement.setop_all;
+	inner->children.reserve(statement.children.size());
+	for (auto &child : statement.children) {
+		inner->children.push_back(child->Copy());
+	}
 	auto outer = make_uniq<SelectNode>();
-	vector<unique_ptr<ResultModifier>> inner_modifiers;
-	for (auto &modifier : inner_setop.modifiers) {
+	for (auto &modifier : statement.modifiers) {
 		if (modifier->type == ResultModifierType::DISTINCT_MODIFIER) {
-			inner_modifiers.push_back(std::move(modifier));
+			inner->modifiers.push_back(modifier->Copy());
 		} else {
-			outer->modifiers.push_back(std::move(modifier));
+			outer->modifiers.push_back(modifier->Copy());
 		}
 	}
-	inner_setop.modifiers = std::move(inner_modifiers);
 	auto subquery = make_uniq<SelectStatement>();
 	subquery->node = std::move(inner);
 	outer->select_list.push_back(make_uniq<StarExpression>());

@@ -1,0 +1,307 @@
+# name: test/sql/cte/materialized/materialized_cte_setop_order_by.test
+# description: Materialized CTE is evaluated once in set operations with ORDER BY expressions
+# group: [materialized]
+
+# Issue #30228: UNION ALL with subquery in ORDER BY referencing the materialized CTE
+statement ok
+CREATE SEQUENCE seq_union_all;
+
+query I
+WITH cte AS MATERIALIZED (SELECT nextval('seq_union_all') AS x)
+SELECT x FROM cte UNION ALL SELECT x FROM cte
+ORDER BY x + (SELECT max(x) FROM cte);
+----
+1
+1
+
+query I
+SELECT currval('seq_union_all');
+----
+1
+
+# Equivalent wrapped query
+statement ok
+CREATE SEQUENCE seq_wrapped;
+
+query I
+WITH cte AS MATERIALIZED (SELECT nextval('seq_wrapped') AS x)
+SELECT * FROM (SELECT x FROM cte UNION ALL SELECT x FROM cte)
+ORDER BY x + (SELECT max(x) FROM cte);
+----
+1
+1
+
+query I
+SELECT currval('seq_wrapped');
+----
+1
+
+# UNION (distinct)
+statement ok
+CREATE SEQUENCE seq_union;
+
+query I
+WITH cte AS MATERIALIZED (SELECT nextval('seq_union') AS x)
+SELECT x FROM cte UNION SELECT x FROM cte
+ORDER BY x + (SELECT max(x) FROM cte);
+----
+1
+
+query I
+SELECT currval('seq_union');
+----
+1
+
+# UNION BY NAME and UNION ALL BY NAME
+statement ok
+CREATE SEQUENCE seq_union_by_name;
+
+query I
+WITH cte AS MATERIALIZED (SELECT nextval('seq_union_by_name') AS x)
+SELECT x FROM cte UNION ALL BY NAME SELECT x FROM cte
+ORDER BY x + (SELECT max(x) FROM cte);
+----
+1
+1
+
+query I
+SELECT currval('seq_union_by_name');
+----
+1
+
+# INTERSECT and INTERSECT ALL
+statement ok
+CREATE SEQUENCE seq_intersect;
+
+query I
+WITH cte AS MATERIALIZED (SELECT nextval('seq_intersect') AS x)
+SELECT x FROM cte INTERSECT SELECT x FROM cte
+ORDER BY x + (SELECT max(x) FROM cte);
+----
+1
+
+query I
+SELECT currval('seq_intersect');
+----
+1
+
+statement ok
+CREATE SEQUENCE seq_intersect_all;
+
+query I
+WITH cte AS MATERIALIZED (SELECT nextval('seq_intersect_all') AS x)
+SELECT x FROM cte INTERSECT ALL SELECT x FROM cte
+ORDER BY x + (SELECT max(x) FROM cte);
+----
+1
+
+query I
+SELECT currval('seq_intersect_all');
+----
+1
+
+# EXCEPT and EXCEPT ALL
+statement ok
+CREATE SEQUENCE seq_except;
+
+query I
+WITH cte AS MATERIALIZED (SELECT nextval('seq_except') AS x)
+SELECT x FROM cte EXCEPT SELECT x + 1 FROM cte
+ORDER BY x + (SELECT max(x) FROM cte);
+----
+1
+
+query I
+SELECT currval('seq_except');
+----
+1
+
+statement ok
+CREATE SEQUENCE seq_except_all;
+
+query I
+WITH cte AS MATERIALIZED (SELECT nextval('seq_except_all') AS x)
+SELECT x FROM cte EXCEPT ALL SELECT x + 1 FROM cte
+ORDER BY x + (SELECT max(x) FROM cte);
+----
+1
+
+query I
+SELECT currval('seq_except_all');
+----
+1
+
+# Default CTE materialization with volatile expression
+statement ok
+CREATE SEQUENCE seq_default;
+
+query I
+WITH cte AS (SELECT nextval('seq_default') AS x)
+SELECT x FROM cte UNION ALL SELECT x FROM cte
+ORDER BY x + (SELECT max(x) FROM cte);
+----
+1
+1
+
+query I
+SELECT currval('seq_default');
+----
+1
+
+# Subquery in LIMIT combined with ORDER BY expression
+statement ok
+CREATE SEQUENCE seq_limit;
+
+query I
+WITH cte AS MATERIALIZED (SELECT nextval('seq_limit') AS x)
+SELECT x FROM cte UNION ALL SELECT x FROM cte
+ORDER BY x + 1 LIMIT (SELECT max(x) FROM cte);
+----
+1
+
+query I
+SELECT currval('seq_limit');
+----
+1
+
+# Multiple chained materialized CTEs
+statement ok
+CREATE SEQUENCE seq_multi;
+
+query I
+WITH cte1 AS MATERIALIZED (SELECT nextval('seq_multi') AS x),
+     cte2 AS MATERIALIZED (SELECT x + 10 AS y FROM cte1)
+SELECT x FROM cte1 UNION ALL SELECT y FROM cte2
+ORDER BY x + (SELECT max(y) FROM cte2);
+----
+1
+11
+
+query I
+SELECT currval('seq_multi');
+----
+1
+
+# Recursive CTE
+statement ok
+CREATE SEQUENCE seq_rec;
+
+query I
+WITH RECURSIVE cte AS (
+	SELECT nextval('seq_rec') AS x
+	UNION ALL
+	SELECT x + 1 FROM cte WHERE x < 2
+)
+SELECT x FROM cte UNION ALL SELECT x FROM cte
+ORDER BY x + (SELECT max(x) FROM cte);
+----
+1
+1
+2
+2
+
+query I
+SELECT currval('seq_rec');
+----
+1
+
+# Correlated subquery in ORDER BY referencing the materialized CTE
+statement ok
+CREATE SEQUENCE seq_corr;
+
+query I
+WITH cte AS MATERIALIZED (SELECT nextval('seq_corr') AS x)
+SELECT x FROM cte UNION ALL SELECT x + 1 AS x FROM cte
+ORDER BY (SELECT max(c.x) FROM cte c WHERE c.x <= x), x;
+----
+1
+2
+
+query I
+SELECT currval('seq_corr');
+----
+1
+
+# CTE referenced only in ORDER BY subquery of a set operation
+statement ok
+CREATE SEQUENCE seq_order_only;
+
+query I
+WITH cte AS MATERIALIZED (SELECT nextval('seq_order_only') AS x)
+SELECT 2 AS x UNION ALL SELECT 1 AS x
+ORDER BY x + (SELECT max(x) FROM cte);
+----
+1
+2
+
+query I
+SELECT currval('seq_order_only');
+----
+1
+
+# Nested WITH inside one branch preserves branch-local CTE while sharing outer CTE
+statement ok
+CREATE SEQUENCE seq_nested_outer;
+
+statement ok
+CREATE SEQUENCE seq_nested_inner;
+
+query I
+WITH outer_cte AS MATERIALIZED (SELECT nextval('seq_nested_outer') AS x)
+(WITH inner_cte AS MATERIALIZED (SELECT nextval('seq_nested_inner') + x AS x FROM outer_cte) SELECT x FROM inner_cte)
+UNION ALL
+SELECT x FROM outer_cte
+ORDER BY x + (SELECT max(x) FROM outer_cte);
+----
+1
+2
+
+query II
+SELECT currval('seq_nested_outer'), currval('seq_nested_inner');
+----
+1	1
+
+# CTE shadowing an outer CTE of the same name
+statement ok
+CREATE SEQUENCE seq_shadow_outer;
+
+statement ok
+CREATE SEQUENCE seq_shadow_inner;
+
+query I
+WITH cte AS MATERIALIZED (SELECT nextval('seq_shadow_outer') AS x)
+SELECT * FROM (
+	WITH cte AS MATERIALIZED (SELECT nextval('seq_shadow_inner') AS x)
+	SELECT x FROM cte UNION ALL SELECT x FROM cte
+	ORDER BY x + (SELECT max(x) FROM cte)
+);
+----
+1
+1
+
+query I
+SELECT currval('seq_shadow_inner');
+----
+1
+
+statement error
+SELECT currval('seq_shadow_outer');
+----
+sequence is not yet defined
+
+# Data-modifying CTE with wrapped set operation ORDER BY stays at top level
+statement ok
+CREATE TABLE dml_t (x INT);
+
+query I
+WITH ins AS (INSERT INTO dml_t VALUES (1) RETURNING x)
+SELECT x FROM ins UNION ALL SELECT x FROM ins
+ORDER BY x + (SELECT max(x) FROM ins);
+----
+1
+1
+
+query I
+SELECT count(*) FROM dml_t;
+----
+1
